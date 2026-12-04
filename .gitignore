@@ -5,3 +5,4 @@ outputs/
 .venv/
 .denoise-tools/
 models/
+.denoise-envs/

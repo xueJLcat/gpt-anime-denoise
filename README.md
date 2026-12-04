@@ -1,5 +1,7 @@
 # gpt-anime-denoise
 
+此 fork 基于 [CXP-2024/gpt-anime-denoise](https://github.com/CXP-2024/gpt-anime-denoise) 的 `b05017f`。主要修改是 Intel XPU 支持及 NVIDIA、Intel、CPU 独立环境启动器。Windows 用户可解压仓库后双击 `设备与环境管理.bat`。
+
 去除 GPT 生图（gpt-image-2 / 2.5 / 2.6、ChatGPT、Codex 内置 image_gen）在**二次元 / 番剧画风**图里留下的 **GPT 风味噪点**，包括但不限于鱼鳞状纹理、碎片化细节、碎片化阴影，不重画画面。
 
 Removes the "GPT-flavoured" noise OpenAI's GPT image models leave in anime and TV-anime style images (fish-scale texture, fragmented detail, fragmented shading and the like) without redrawing the picture.
@@ -84,7 +86,21 @@ QQ 群：**1130507071**，欢迎来做技术交流。群里聊 AI 视频、AI �
 python denoise_app.py      # 自动在浏览器打开 http://127.0.0.1:7865/
 ```
 
-Windows 上也可以双击 `去噪工具.bat`：它依次找环境变量 `DENOISE_PYTHON`、本文件夹的 `.venv`、`py` 启动器和 PATH 里的 Python，用第一个装好了依赖的。电脑有 NVIDIA 显卡或支持的 AMD 显卡时，用不上显卡的 Python（CPU 版 torch、驱动太旧等）会被跳过，免得全局 Python 里的 CPU 版 torch 让你一直跑在 CPU 上；跳过哪个、为什么，窗口里都会写出来。一键安装确认过这张显卡只能用 CPU 时会记下来，之后双击直接用 CPU 版启动，不再反复安装（换了显卡或驱动会重新检查）；`DENOISE_PYTHON` 指定的不受这条限制，确实想用 CPU 版就设它。都没有就在窗口里运行一键安装（见下面「一键安装依赖」），装完自动打开。网页启动失败时会弹窗显示错误和日志位置，不会一闪就没了。图片只在本机处理，不会上传；结果自动存到 `outputs/`（可用环境变量 `ANIME_DENOISE_OUTPUT` 改位置）。
+**Windows 手动选择启动设备**：双击 `设备与环境管理.bat`，输入 **1 NVIDIA**、**2 Intel** 或 **3 CPU**。首次启动会询问是否下载，之后复用对应环境。选 **4** 查看三个环境的位置、PyTorch 版本及设备自检结果，选 **5** 单独安装或修复指定环境。GPU 自检失败会显示原因并返回菜单。
+
+三个环境分别保存在 `.denoise-envs/cuda`、`.denoise-envs/xpu`、`.denoise-envs/cpu`，共用项目的模型与输出目录。三个网页端口分别为 7866、7867、7868，可从不同窗口同时启动。网页中的退出按钮或启动窗口的 Ctrl+C 会结束服务。原有自动选择入口仍是 `去噪工具.bat`（7865）。
+
+也可以在项目目录直接运行：
+
+```powershell
+py manage_env.py status
+py manage_env.py status cpu
+py manage_env.py install xpu
+py manage_env.py start cuda
+py manage_env.py start cpu --no-browser
+```
+
+Windows 上也可以双击 `去噪工具.bat`：它依次找环境变量 `DENOISE_PYTHON`、本文件夹的 `.venv`、`py` 启动器和 PATH 里的 Python，用第一个装好了依赖的。电脑有 NVIDIA 显卡或支持的 AMD / Intel Arc 显卡时，用不上显卡的 Python（CPU 版 torch、驱动太旧等）会被跳过，免得全局 Python 里的 CPU 版 torch 让你一直跑在 CPU 上；跳过哪个、为什么，窗口里都会写出来。一键安装确认过这张显卡只能用 CPU 时会记下来，之后双击直接用 CPU 版启动，不再反复安装（换了显卡或驱动会重新检查）；`DENOISE_PYTHON` 指定的不受这条限制，确实想用 CPU 版就设它。都没有就在窗口里运行一键安装（见下面「一键安装依赖」），装完自动打开。网页启动失败时会弹窗显示错误和日志位置，不会一闪就没了。图片只在本机处理，不会上传；结果自动存到 `outputs/`（可用环境变量 `ANIME_DENOISE_OUTPUT` 改位置）。
 
 ![GUI 总览](examples/gui_compare.webp)
 
@@ -163,7 +179,7 @@ Windows 上也可以双击 `去噪工具.bat`：它依次找环境变量 `DENOIS
 
 ```bash
 python setup_env.py                      # 识别显卡，显示方案和下载量，确认后装到本文件夹的 .venv
-python setup_env.py --kind cpu           # 也可以手动指定：auto / cuda / rocm / mps / cpu
+python setup_env.py --kind cpu           # 也可以手动指定：auto / cuda / rocm / xpu / mps / cpu
 ```
 
 只用 Python 标准库，装之前会先问。全部装在 `.venv`（和 AMD 需要的 `.denoise-tools`）里，不改系统，删掉这两个文件夹就是卸载。
@@ -173,11 +189,14 @@ python setup_env.py --kind cpu           # 也可以手动指定：auto / cuda /
 | NVIDIA | CUDA 版 PyTorch，自动选驱动能跑的最新 CUDA 版本 | 只要显卡驱动，不用装 CUDA Toolkit（PyTorch 自带 CUDA 运行库） |
 | AMD（Windows） | AMD 官方的 ROCm 7.2.1 for Windows 版 PyTorch，支持 RX 7000 / 9000、Radeon PRO W7000、Ryzen AI Max | 较新的 AMD 驱动（AMD 为 7.2.1 指定 26.2.2）。这套只有 Python 3.12 的包，电脑上没有 3.12 时会用 uv 下一份独立的，不改 PATH 和注册表 |
 | Apple Silicon（M 系列 Mac） | PyPI 上的普通 PyTorch wheel，自带 Metal（MPS） | — 不用装别的 |
+| Intel Core Ultra 的 Arc 核显、Arc 独显 | XPU 版 PyTorch | 与显卡匹配的 Intel 驱动 |
 | 其他 | CPU 版 | — |
 
 装完会实际导入 torch 检查能不能用上显卡；驱动太旧时环境照样能用（CPU），并提示去更新驱动。
 
-设备在运行时自动选，需要指定就加 `--device`：NVIDIA 用 `cuda`，Apple Silicon 用 `mps`，其余用 `cpu`（三平台同一套命令）。Metal 没有 float64，所以 L0 在 MPS 上跑单精度：作者在一张约 79 万像素的图上实测，和 CPU 结果相比只有 3 个像素差 2 级，其余完全一样。
+Intel 核显支持范围参见 [PyTorch 官方硬件列表](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html)。旧款 HD、UHD 和 Iris Xe 默认使用 CPU。型号显示为通用名称时，可手动运行 `python setup_env.py --kind xpu` 测试。安装器会实际运行一次 FP32 卷积；通过后可用项目虚拟环境启动图形界面，例如 Windows 下运行 `.\.venv\Scripts\python.exe denoise_app.py`。界面左上角显示设备型号及 XPU。超分和自动选中人物使用 XPU，L0 平滑使用 CPU 双精度。
+
+设备在运行时自动选，需要指定就加 `--device`：NVIDIA 用 `cuda`，Intel Arc 用 `xpu`，Apple Silicon 用 `mps`，其余用 `cpu`（三平台同一套命令）。Metal 没有 float64，所以 L0 在 MPS 上跑单精度：作者在一张约 79 万像素的图上实测，和 CPU 结果相比只有 3 个像素差 2 级，其余完全一样。
 
 ### 模型文件和手动下载
 
@@ -213,7 +232,7 @@ python denoise.py image.png --l0 0.002   # 自行调节 L0 强度
 
 支持 PNG、JPEG、WebP、BMP、GIF（静态）、TIFF、AVIF。透明背景、EXIF 方向和 RGB 图的色彩配置（ICC）会保留，16 位图会正确转成 8 位，CMYK 按内嵌配置转成 RGB；输出都是 PNG。
 
-模型在第一次运行时自动下载到本文件夹的 `models/`（默认方案只要约 18 MB，带 SHA-256 校验），也可以用 `--models` 指定已有目录；下载不下来时见[模型文件和手动下载](#模型文件和手动下载)。有 NVIDIA 显卡时自动用 GPU，Apple Silicon 用 MPS，其余（集显、Intel Mac）用 CPU，结果一样，只是慢。
+模型在第一次运行时自动下载到本文件夹的 `models/`（默认方案只要约 18 MB，带 SHA-256 校验），也可以用 `--models` 指定已有目录；下载不下来时见[模型文件和手动下载](#模型文件和手动下载)。有 NVIDIA 显卡时自动用 GPU，Apple Silicon 用 MPS，支持的 Intel Arc 使用 XPU，其余使用 CPU。
 
 实测速度（1024×1536，约 157 万像素，和 Codex 默认出的 16:9 图 1672×941 差不多大；默认方案）：
 

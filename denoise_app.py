@@ -3,7 +3,7 @@
     python denoise_app.py            # opens http://127.0.0.1:7865/ in the browser
 
 Everything runs on this machine; the page only talks to this local server.
-Launching it again while it runs just reopens the page (an older copy left running after an update is replaced).
+Launching it again while it runs just reopens the page.
 Finished images are also saved to ./outputs (override with the ANIME_DENOISE_OUTPUT environment variable).
 """
 import hashlib
@@ -12,7 +12,6 @@ import json
 import os
 import re
 import secrets
-import signal
 import subprocess
 import sys
 import threading
@@ -24,10 +23,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-PORT = 7865  # fixed, so a second launch just reopens the running app
+PROFILE = os.environ.get("ANIME_DENOISE_PROFILE", "auto")
+PORTS = {"auto": 7865, "cuda": 7866, "xpu": 7867, "cpu": 7868}
+if PROFILE not in PORTS:
+    raise SystemExit(f"未知启动设备：{PROFILE}")
+PORT = PORTS[PROFILE]
 HERE = Path(__file__).resolve().parent
-# Fingerprint of the backend code: a launch replaces a running copy whose code is older.
-VERSION = hashlib.sha1(b"".join((HERE / n).read_bytes() for n in ("denoise_app.py", "denoise.py"))).hexdigest()[:12]
+INSTANCE = hashlib.sha256(os.fsencode(str(HERE)) + b"\0" + os.fsencode(sys.prefix)).hexdigest()[:16]
+VERSION = hashlib.sha1(b"".join((HERE / n).read_bytes() for n in ("denoise_app.py", "denoise.py", "intel_gpu.py", "animeseg.py"))).hexdigest()[:12]
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -38,24 +41,19 @@ def _running_info():
         return None
 
 
-if __name__ == "__main__":  # check before the slow torch import
+def reopen_existing():
     info = _running_info()
-    if info and info.get("app") == "anime-denoise":
-        if info.get("version") == VERSION or info.get("busy"):
-            if "--no-browser" not in sys.argv:
-                webbrowser.open(f"http://127.0.0.1:{PORT}/")
-            sys.exit(0)
-        try:  # outdated copy from before an update: replace it
-            os.kill(int(info["pid"]), signal.SIGTERM)
-            time.sleep(0.8)
-        except Exception:
-            pass
-    elif info and "device" in info and "app" not in info:  # first app version (no pid, quit had no token)
-        try:
-            OPENER.open(urllib.request.Request(f"http://127.0.0.1:{PORT}/api/quit", data=b"", method="POST"), timeout=2)
-            time.sleep(0.8)
-        except Exception:
-            pass
+    if not isinstance(info, dict) or info.get("app") != "anime-denoise":
+        return False
+    if info.get("version") != VERSION or info.get("instance") != INSTANCE or info.get("profile") != PROFILE:
+        raise SystemExit(f"端口 {PORT} 已有其他版本或环境的服务，请先在原页面退出。")
+    if "--no-browser" not in sys.argv:
+        webbrowser.open(f"http://127.0.0.1:{PORT}/")
+    return True
+
+
+if __name__ == "__main__" and "--check-env" not in sys.argv and reopen_existing():
+    sys.exit(0)
 
 from PIL import Image, UnidentifiedImageError  # noqa: E402
 
@@ -66,8 +64,22 @@ PAGE = HERE / "app" / "index.html"
 ICON = HERE / "app" / "icon.ico"
 OUTPUT = Path(os.environ.get("ANIME_DENOISE_OUTPUT", HERE / "outputs"))
 MODELS_DIR = dn.MODELS_DIR
-DEVICE = dn.default_device()
+DEVICE = dn.default_device() if PROFILE == "auto" else PROFILE
+if PROFILE != "auto":
+    try:
+        import psutil, spandrel, torchvision  # validate the selected installation before serving
+    except (ImportError, OSError, RuntimeError) as error:
+        raise SystemExit(f"环境依赖加载失败，请选择安装 / 修复：{error}") from None
+if PROFILE == "cuda":
+    if not dn.torch.version.cuda or not dn.torch.cuda.is_available():
+        raise SystemExit("当前环境无法访问 NVIDIA CUDA。")
+    (dn.torch.ones(1, device="cuda") + 1).item()
+elif PROFILE == "xpu":
+    _, error = dn.probe_xpu(dn.torch)
+    if error:
+        raise SystemExit(error)
 DEVICE_NAME = (dn.torch.cuda.get_device_name(0) if DEVICE == "cuda"
+               else dn.torch.xpu.get_device_name(0).encode("ascii", "replace").decode() + " (XPU)" if DEVICE == "xpu"
                else "Apple GPU (MPS)" if DEVICE == "mps" else "CPU")  # ASCII: it also goes into a response header
 MAX_BYTES = 1024 * 1024 * 1024  # a safety net only; the real limit is MAX_PIXELS
 DRAIN_MAX = 2 * 1024 * 1024 * 1024  # an oversized upload up to this size is read and dropped so the error reaches the page
@@ -247,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, ICON.read_bytes(), "image/x-icon")
         elif path == "/api/info":
             self._json({"app": "anime-denoise", "version": VERSION, "pid": os.getpid(), "busy": progress["busy"],
-                        "device": DEVICE_NAME, "gpu_note": dn.GPU_NOTE, "down": 0.6, "l0": dn.L0, "output": str(OUTPUT),
+                        "instance": INSTANCE, "profile": PROFILE, "device": DEVICE_NAME, "gpu_note": dn.GPU_NOTE, "down": 0.6, "l0": dn.L0, "output": str(OUTPUT),
                         "max_bytes": MAX_BYTES, "pixels": {"recommend": RECOMMEND_PIXELS, "warn": WARN_PIXELS, "max": MAX_PIXELS}, "seg_ready": dn.model_path("animeseg", MODELS_DIR) is not None})
         elif path == "/api/progress":
             p = dict(progress)
@@ -325,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("只能保存 PNG")
                 name = safe_name(q.get("name", ["image.png"])[0])
                 OUTPUT.mkdir(parents=True, exist_ok=True)
-                tmp = OUTPUT / (name + ".tmp")
+                tmp = OUTPUT / (name + f".{secrets.token_hex(8)}.tmp")
                 tmp.write_bytes(data)
                 tmp.replace(OUTPUT / name)
                 return self._json({"file": name, "dir": str(OUTPUT)})
@@ -359,10 +371,10 @@ def main():
     try:
         srv = Server(("127.0.0.1", PORT), Handler)
     except OSError:  # started at the same moment as another copy, or the port is taken by something else
-        if _running_info():
-            if "--no-browser" not in sys.argv:
-                webbrowser.open(f"http://127.0.0.1:{PORT}/")
+        if reopen_existing():
             return
+        if PROFILE != "auto":
+            raise SystemExit(f"无法监听端口 {PORT}，请检查端口是否已被占用。")
         srv = Server(("127.0.0.1", 0), Handler)
     url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"Anime Denoise running at {url}  ({DEVICE_NAME}, outputs -> {OUTPUT})", flush=True)
@@ -372,4 +384,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--check-env" in sys.argv:
+        print(f"PyTorch {dn.torch.__version__} | {DEVICE_NAME}")
+    else:
+        main()

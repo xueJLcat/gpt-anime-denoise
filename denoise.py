@@ -2,7 +2,7 @@
 anime and TV-anime style images.
 
 Default method (recommended): downscale to 60% -> Real-ESRGAN x4plus anime 6B -> resize back -> L0 smoothing 0.001.
-With an NVIDIA GPU both steps run on it (about 2 s for a 1.6 MP image); without one everything runs on the CPU.
+Intel XPU accelerates model inference. L0 smoothing uses the CPU on this backend.
 
   python denoise.py image.png [more.png ...]            # default method only
   python denoise.py image.png --all                      # all 7 candidates + a 4x2 comparison sheet
@@ -12,6 +12,8 @@ With an NVIDIA GPU both steps run on it (about 2 s for a 1.6 MP image); without 
 Outputs keep the input size. Models are downloaded on first use into --models (default: the models folder next to
 this file; copies already in ~/.cache/gpt-anime-denoise from older versions are used as they are).
 """
+from intel_gpu import probe_xpu
+
 import argparse
 import hashlib
 import io
@@ -125,7 +127,7 @@ def fetch(key, folder=MODELS_DIR):
         if hashlib.sha256(data).hexdigest() != SHA256[name]:
             errors.append(f"{u.split('/')[2]}：下载的文件校验不符（不完整或被替换），没有保存")
             continue
-        tmp = folder / (name + ".part")
+        tmp = folder / (name + f".{os.getpid()}.part")
         tmp.write_bytes(data)
         tmp.replace(folder / name)
         return folder / name
@@ -141,7 +143,7 @@ GPU_NOTE = ""  # set by default_device() when a visible GPU can't run this torch
 
 
 def default_device():
-    """CUDA, else Apple Metal (MPS), else the CPU; --device still overrides.
+    """CUDA, else Intel XPU, else Apple Metal (MPS), else the CPU; --device still overrides.
 
     is_available() is also true when this torch build has no kernels for the card (a cu130 build on a GTX 10xx), so
     one tiny kernel is run first; when it fails, GPU_NOTE explains and the CPU is used instead of crashing later.
@@ -155,6 +157,13 @@ def default_device():
             GPU_NOTE = (f"已安装的 PyTorch 不支持这张显卡（{torch.cuda.get_device_name(0)}），先用 CPU 运行；"
                         "重新运行 setup_env.py 可以换成支持它的版本。")
             print(GPU_NOTE, file=sys.stderr, flush=True)
+    if getattr(torch.version, "xpu", None):
+        name, error = probe_xpu(torch)
+        if name:
+            GPU_NOTE = ""
+            return "xpu"
+        GPU_NOTE = error
+        print(error, file=sys.stderr, flush=True)
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return "mps"
     return "cpu"
@@ -169,6 +178,8 @@ def _clear(device):
     """Release the backend's cached blocks after a big step (a no-op on the CPU)."""
     if str(device).startswith("cuda"):
         torch.cuda.empty_cache()
+    elif str(device).startswith("xpu"):
+        torch.xpu.empty_cache()
     elif str(device).startswith("mps"):
         torch.mps.empty_cache()
 
@@ -316,6 +327,12 @@ TAIL_BYTES = 16000  # per input pixel of a tail band (64 channels at 4x: input +
 
 
 def _free_bytes(device):
+    if str(device).startswith("xpu"):
+        try:
+            return torch.xpu.mem_get_info(device)[0]
+        except (AttributeError, RuntimeError, NotImplementedError):
+            # Older XPU runtimes cannot report the graphics memory budget.
+            return 1 << 30
     if str(device).startswith("cuda"):
         return torch.cuda.mem_get_info()[0]
     if str(device).startswith("mps"):
@@ -455,8 +472,14 @@ def main():
     ap.add_argument("--l0", type=l0_strength, default=L0,
                     help="L0 strength for the *_l0 methods (default 0.001; try 0.0005-0.002; 0 skips L0)")
     ap.add_argument("--models", default=str(MODELS_DIR))
-    ap.add_argument("--device", default=default_device())
+    ap.add_argument("--device", help="auto-detected by default; e.g. cpu, cuda, mps, xpu or xpu:0")
     a = ap.parse_args()
+    if a.device is None:
+        a.device = default_device()
+    elif a.device.startswith("xpu"):
+        _, error = probe_xpu(torch, a.device)
+        if error:
+            ap.error(error)
 
     files = []
     for p in map(Path, a.inputs):

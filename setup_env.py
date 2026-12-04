@@ -1,7 +1,7 @@
 """One-click dependency install for gpt-anime-denoise. Needs only the Python standard library.
 
     python setup_env.py                 # detect the graphics card, show the plan, ask, install into .venv
-    python setup_env.py --kind cpu      # force a kind: auto / cuda / rocm / mps / cpu
+    python setup_env.py --kind cpu      # force a kind: auto / cuda / rocm / xpu / mps / cpu
     python setup_env.py --yes           # don't ask
     python setup_env.py --probe auto    # (去噪工具.bat) can THIS Python run the tool? prints PYEXE=<path> if so
     pythonw setup_env.py --launch       # (去噪工具.bat) start the web app; show a message box if it fails
@@ -14,9 +14,12 @@ What it picks:
   .denoise-tools/ without touching PATH, the registry or the user profile.
 - Apple Silicon (macOS): the ordinary PyPI wheel of PyTorch already carries Metal (MPS), so nothing extra is
   downloaded. An Intel Mac, or a Python running under Rosetta, has no Metal device and gets the CPU build.
+- Intel Arc (including Core Ultra Arc integrated graphics): official XPU wheels.
 - Anything else: the CPU build.
 Everything goes into .venv next to this file, then torch is imported and asked for the GPU to check the result.
 """
+from intel_gpu import probe_xpu
+
 import argparse
 import json
 import os
@@ -49,11 +52,12 @@ ROCM_SDK = ["rocm_sdk_core-7.2.1-py3-none-win_amd64.whl", "rocm_sdk_devel-7.2.1-
 # this torch with a CPU build of another version.
 ROCM_TORCH = ["torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl", "torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl"]
 ROCM_GPU = re.compile(r"RX\s*[79]\d{3}|Radeon\s*(AI\s*)?PRO\s*(W7\d{3}|R9\d{3})|Radeon\s*80[56]0S", re.I)
+XPU_GPU = re.compile(r"intel.*(?:arc|meteor lake|lunar lake|arrow lake|panther lake)", re.I)
 DRIVER_PAGE = {"cuda": "https://www.nvidia.com/Download/index.aspx",
                "rocm": "https://www.amd.com/en/support/download/drivers.html"}
-SIZE = {"cuda": "约 2–3 GB", "rocm": "约 2.2 GB（另下约 20 MB 的 Python 3.12）",
+SIZE = {"xpu": "取决于 XPU wheel 和运行库版本", "cuda": "约 2–3 GB", "rocm": "约 2.2 GB（另下约 20 MB 的 Python 3.12）",
         "mps": "约 300 MB", "cpu": "约 200 MB"}
-NAME = {"cuda": "NVIDIA CUDA", "rocm": "AMD ROCm 7.2.1", "mps": "Apple Metal (MPS)", "cpu": "CPU"}
+NAME = {"xpu": "Intel GPU (XPU)", "cuda": "NVIDIA CUDA", "rocm": "AMD ROCm 7.2.1", "mps": "Apple Metal (MPS)", "cpu": "CPU"}
 
 # is_available() is true even when this torch build has no kernels for the card (e.g. a cu130 build on a GTX 10xx),
 # so the probe also runs one tiny kernel on it.
@@ -106,8 +110,8 @@ def run(cmd, env=None):
     return subprocess.run([str(c) for c in cmd], env=env).returncode == 0
 
 
-def pip(*args):
-    return run([PYTHON, "-m", "pip", "install", "--disable-pip-version-check", *args])
+def pip(*args, python=PYTHON):
+    return run([python, "-m", "pip", "install", "--disable-pip-version-check", *args])
 
 
 def apple_silicon():
@@ -124,7 +128,7 @@ def gpu_names():
     if WINDOWS:
         out = capture(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name"])
     elif shutil.which("lspci"):
-        out = "\n".join(x.split(": ", 1)[-1] for x in capture(["lspci"]).splitlines() if "VGA" in x or "3D" in x)
+        out = "\n".join(x.split(": ", 1)[-1] for x in capture(["lspci"]).splitlines() if any(tag in x for tag in ("VGA", "3D controller", "Display controller")))
     else:
         out = ""
     return [x.strip() for x in out.splitlines() if x.strip()]
@@ -157,6 +161,9 @@ def detect():
     amd = next((n for n in names if ROCM_GPU.search(n)), None)
     if amd and WINDOWS:
         return {"kind": "rocm", "gpu": amd, "names": names, "note": "需要较新的 AMD 驱动（AMD 为 ROCm 7.2.1 指定 26.2.2）"}
+    intel = next((n for n in names if XPU_GPU.search(n)), None)
+    if intel:
+        return {"kind": "xpu", "gpu": intel, "names": names, "note": "使用 Intel XPU，装好后检查卷积推理"}
     other = next((n for n in names if re.search(r"radeon|arc|intel", n, re.I)), None)
     note = f"{other} 不在支持列表里，使用 CPU" if other else "没有可用的独立显卡，使用 CPU"
     return {"kind": "cpu", "gpu": None, "names": names, "note": note}
@@ -178,8 +185,8 @@ def cuda_builds(py_tag, driver_cuda):
     return [f"cu{b}" for b in builds]
 
 
-def venv_version():
-    return capture([str(PYTHON), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"]).strip() or None
+def venv_version(python=PYTHON):
+    return capture([str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"]).strip() or None
 
 
 def fresh_venv_if(wrong):
@@ -211,27 +218,28 @@ def python312_venv():
         raise SystemExit("Python 3.12 下载失败。")
 
 
-def other_torch(index):
+def other_torch(index, python=PYTHON):
     """The installed torch's version when it is a build for another index, else None.
 
     pip counts torch 2.x+cpu as already satisfying a request for the CUDA build, so install() must replace it.
     Ask torch for its version: pip records PyPI's wheels without the build tag (the Windows one, a CPU build, is
     plain 2.x to pip but 2.x+cpu to torch). pip's record is the fallback when torch does not import.
     """
-    have = (capture([str(PYTHON), "-c", "import torch; print(torch.__version__)"], timeout=300).strip()
-            or capture([str(PYTHON), "-c", "import importlib.metadata as m; print(m.version('torch'))"]).strip())
-    return have if have and "+" in have and not have.endswith("+" + index) else None
+    have = (capture([str(python), "-c", "import torch; print(torch.__version__)"], timeout=300).strip()
+            or capture([str(python), "-c", "import importlib.metadata as m; print(m.version('torch'))"]).strip())
+    return have if have and ("+" in have or index == "xpu") and not have.endswith("+" + index) else None
 
 
-def gpu_probe():
+def gpu_probe(python=PYTHON):
     """{"cap": "6.1", "kernel": True/False} from .venv's torch; kernel is None when no GPU is visible at all."""
-    out = capture([str(PYTHON), "-c", GPU_PROBE], timeout=300, show_errors=True)
+    out = capture([str(python), "-c", GPU_PROBE], timeout=300, show_errors=True)
     line = next((x for x in out.splitlines() if x.startswith("GPU")), None)
     return json.loads(line[3:]) if line else {}
 
 
-def install(kind, info):
+def install(kind, info, *, allow_cpu_fallback=True, venv=VENV):
     """Installs into .venv; returns the PyTorch index used ("cpu" when every CUDA build failed), or None."""
+    python = venv / ("Scripts/python.exe" if WINDOWS else "bin/python")
     index = None
     if kind == "rocm":
         if not WINDOWS:
@@ -244,11 +252,11 @@ def install(kind, info):
         if not pip("--no-cache-dir", *[f"{ROCM_BASE}/{f}" for f in ROCM_TORCH]):
             raise SystemExit("ROCm 版 PyTorch 安装失败，见上面的信息。")
     else:
-        if not PYTHON.exists():
-            print(f"创建 {VENV} ...", flush=True)
-            if not run([sys.executable, "-m", "venv", VENV]):
+        if not python.exists():
+            print(f"创建 {venv} ...", flush=True)
+            if not run([sys.executable, "-m", "venv", venv]):
                 raise SystemExit("创建虚拟环境失败。")
-        tag = "cp" + (venv_version() or "").replace(".", "")
+        tag = "cp" + (venv_version(python) or "").replace(".", "")
         if kind == "cuda":
             builds = cuda_builds(tag, info.get("driver_cuda"))
             cap = info.get("cap")
@@ -258,8 +266,10 @@ def install(kind, info):
                     print(f"显卡计算能力 {cap}：CUDA 13 版的 PyTorch 已不支持这么老的显卡，只试 CUDA 12 及更早的版本。",
                           flush=True)
                     builds = older
-            indexes = builds + ["cpu"]
-            print("可用的 CUDA 版本（按优先顺序）：" + ", ".join(indexes[:-1]), flush=True)
+            indexes = builds + (["cpu"] if allow_cpu_fallback else [])
+            print("可用的 CUDA 版本（按优先顺序）：" + ", ".join(builds), flush=True)
+        elif kind == "xpu":
+            indexes = ["xpu", "cpu"] if allow_cpu_fallback else ["xpu"]
         elif kind == "mps":
             indexes = [None]  # the PyPI wheel already carries Metal on macOS, no extra index needed
         else:
@@ -267,24 +277,36 @@ def install(kind, info):
         for index in indexes:
             if index is None:
                 print("\n安装 PyTorch（PyPI，自带 MPS）...", flush=True)
-                if pip("torch", "torchvision"):
+                if pip("torch", "torchvision", python=python):
                     break
             else:
                 url = f"{TORCH_INDEX}/{index}"
                 print(f"\n安装 PyTorch（{index}）...", flush=True)
-                other = other_torch(index)
+                other = other_torch(index, python)
                 if other:
                     # pip removes the old build only after the new wheels are downloaded, so a failed download
                     # leaves the working torch in place. The plain install below adds what the new build depends on.
                     print(f"已装的 torch {other} 不是 {index} 版本，下载好新版本后替换。", flush=True)
-                    if not pip("--force-reinstall", "--no-deps", "torch", "torchvision", "--index-url", url):
+                    if not pip("--force-reinstall", "--no-deps", "torch", "torchvision", "--index-url", url, python=python):
                         continue
-                if pip("torch", "torchvision", "--index-url", url):
+                if pip("torch", "torchvision", "--index-url", url, python=python):
+                    if index == "xpu":
+                        out = capture([str(python), str(ROOT / "intel_gpu.py")], timeout=300, show_errors=True)
+                        try:
+                            result = json.loads(out)
+                        except ValueError:
+                            result = {"name": None, "error": "Intel XPU 自检没有完成。"}
+                        if not result["name"]:
+                            print(result["error"], flush=True)
+                            continue
+                        info["xpu_name"] = result["name"]
                     if kind == "cuda" and index != "cpu":
-                        probe = gpu_probe()
+                        probe = gpu_probe(python)
                         if not probe:  # torch crashed or timed out before answering: not a pass
                             print(f"{index} 版 PyTorch 装好了但检查没有完成（原因见上面），换下一个版本。", flush=True)
                             continue
+                        if not allow_cpu_fallback and probe.get("kernel") is None:
+                            raise SystemExit("CUDA 无法访问 NVIDIA 显卡，请检查驱动或设备权限。")
                         if probe.get("kernel") is False:  # installed, but this build has no kernels for the card
                             info["no_kernel"] = probe.get("cap")
                             print(f"{index} 版 PyTorch 跑不了这张显卡（计算能力 {probe.get('cap')}），换更早的 CUDA 版。",
@@ -294,19 +316,24 @@ def install(kind, info):
         else:
             raise SystemExit("PyTorch 安装失败，见上面的信息。")
     print("\n安装其余依赖 ...", flush=True)
-    if not pip("-r", ROOT / "requirements.txt"):
+    if not pip("-r", ROOT / "requirements.txt", python=python):
         raise SystemExit("依赖安装失败，见上面的信息。")
     return index
 
 
 def gpu_kind():
-    """"cuda" / "rocm" when this computer has a card the tool can use, else None (no PowerShell call on NVIDIA)."""
+    """Expected accelerator for the launcher, with a fast path on NVIDIA."""
     if MACOS:
         return None
     if shutil.which("nvidia-smi"):
         return "cuda"
-    if WINDOWS and any(ROCM_GPU.search(n) for n in gpu_names()):
+    names = gpu_names()
+    if any("nvidia" in n.lower() for n in names):
+        return "cuda"
+    if WINDOWS and any(ROCM_GPU.search(n) for n in names):
         return "rocm"
+    if any(XPU_GPU.search(n) for n in names):
+        return "xpu"
     return None
 
 
@@ -314,6 +341,9 @@ def gpu_fingerprint(kind):
     """What a CPU fallback depends on: the cards and, for NVIDIA, the driver version."""
     if kind == "cuda":
         return capture(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"]).strip()
+    if kind == "xpu" and WINDOWS:
+        return capture(["powershell", "-NoProfile", "-Command",
+                        "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + ' ' + $_.DriverVersion }"]).strip()
     return "; ".join(gpu_names())
 
 
@@ -331,7 +361,9 @@ def probe(mode):
     if kind:
         build = torch.version.cuda if kind == "cuda" else getattr(torch.version, "hip", None)
         problem = None
-        if not build:
+        if kind == "xpu":
+            _, problem = probe_xpu(torch)
+        elif not build:
             problem = f"torch {torch.__version__} 是 CPU 版，而这台电脑有 {'NVIDIA' if kind == 'cuda' else 'AMD'} 显卡"
         elif not torch.cuda.is_available():
             problem = f"torch {torch.__version__} 用不了显卡（驱动没装好或版本太旧）"
@@ -401,7 +433,7 @@ def main():
     if sys.argv[1:] == ["--launch"]:
         raise SystemExit(launch())
     ap = argparse.ArgumentParser(description="Install the dependencies into .venv for this computer's graphics card.")
-    ap.add_argument("--kind", choices=["auto", "cuda", "rocm", "mps", "cpu"], default="auto")
+    ap.add_argument("--kind", choices=["auto", "cuda", "rocm", "xpu", "mps", "cpu"], default="auto")
     ap.add_argument("--yes", action="store_true", help="install without asking")
     a = ap.parse_args()
 
@@ -427,11 +459,19 @@ def main():
         raise SystemExit("装完了，但依赖无法导入，见上面的信息。")
     r = json.loads(line[5:])
     gpu_works = bool(r["gpu"]) and r.get("kernel") is not False
-    if kind in ("cuda", "rocm") and not gpu_works:  # so the next double-click starts on the CPU instead of reinstalling
+    if kind == "xpu":
+        gpu_works = index == "xpu"
+    if kind in ("cuda", "rocm", "xpu") and not gpu_works:  # so the next double-click starts on the CPU instead of reinstalling
         CPU_FALLBACK.write_text(json.dumps({"kind": kind, "gpu": gpu_fingerprint(kind), "torch": r["torch"]}),
                                 encoding="utf-8")
     else:
         CPU_FALLBACK.unlink(missing_ok=True)
+    if kind == "xpu":
+        if gpu_works:
+            print(f"完成：torch {r['torch']} · Intel XPU · {info['xpu_name']}")
+        else:
+            print("当前使用 CPU 版。更新 Intel 驱动后可重新运行 setup_env.py --kind xpu。")
+        return
     if r["gpu"] and r.get("kernel") is False:  # e.g. a ROCm build, or a manual --kind, that can't run on this card
         print(f"\n装好了，但 torch {r['torch']} 跑不了这张显卡（{r['gpu']}，计算能力 {r.get('cap')}）："
               "显卡能识别，这个版本里却没有它能用的计算代码。工具会自动改用 CPU；想用显卡的话，"
